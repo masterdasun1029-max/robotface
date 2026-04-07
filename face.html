@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Robot Eyes</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #05050f;
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  #robot-screen {
+    width: 100vw;
+    height: 100vh;
+    position: relative;
+    overflow: hidden;
+  }
+
+  #scanline {
+    position: absolute; left: 0; width: 100%; height: 2px;
+    background: rgba(0,255,200,0.04);
+    animation: scan 5s linear infinite;
+    pointer-events: none; z-index: 10;
+  }
+  @keyframes scan { 0%{top:0%} 100%{top:100%} }
+
+  canvas { width: 100%; height: 100%; display: block; }
+
+  #mic-btn {
+    position: fixed;
+    bottom: 48px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 100;
+    background: rgba(0,229,204,0.12);
+    border: 2px solid rgba(0,229,204,0.5);
+    color: #00e5cc;
+    font-family: monospace;
+    font-size: 15px;
+    letter-spacing: 0.1em;
+    padding: 14px 36px;
+    border-radius: 999px;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+    transition: opacity 0.5s ease, transform 0.5s ease;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  #mic-btn .dot {
+    width: 9px; height: 9px;
+    border-radius: 50%;
+    background: #00e5cc;
+    animation: mblink 1.2s infinite;
+  }
+  @keyframes mblink { 0%,100%{opacity:1} 50%{opacity:0.2} }
+  #mic-btn.hidden {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateX(-50%) translateY(20px);
+  }
+</style>
+</head>
+<body>
+
+<div id="robot-screen">
+  <div id="scanline"></div>
+  <canvas id="face-canvas"></canvas>
+</div>
+
+<button id="mic-btn" onclick="activateMic()">
+  <span class="dot"></span> Start Listening
+</button>
+
+<script>
+const canvas = document.getElementById('face-canvas');
+const ctx = canvas.getContext('2d');
+const screen = document.getElementById('robot-screen');
+
+let currentEmotion = 'neutral';
+let blinkProgress = 0;
+let isBlinking = false;
+let lastBlink = Date.now();
+let blinkInterval = 3000;
+let recognition = null;
+let excitedBounce = 0;
+let excitedStars = [];
+
+// Eye look direction (natural look-around every 10 seconds)
+let eyeOffsetX = 0;
+let eyeOffsetY = 0;
+let eyeOffsetTargetX = 0;
+let eyeOffsetTargetY = 0;
+let lastLook = Date.now();
+const LOOK_INTERVAL = 10000;
+
+// Emotion colors
+const EMOTIONS = {
+  neutral:  { color: '#00e5cc' },
+  happy:    { color: '#f5c518' },
+  sad:      { color: '#4a90e2' },
+  angry:    { color: '#e24b4a' },
+  love:     { color: '#e8658a' },
+  excited:  { color: '#f97316' },
+};
+
+// Voice keyword map
+const KEYWORDS = {
+  sad:     ['sad','unhappy','depressed','upset','cry','down','miserable','crying','tears'],
+  happy:   ['happy','joy','great','wonderful','glad','good','yay','fantastic','pleased'],
+  angry:   ['angry','anger','mad','furious','rage','annoyed','hate','frustrat','irritated'],
+  love:    ['love','adore','heart','crush','romantic','like you','miss you'],
+  excited: ['excited','wow','amazing','awesome','incredible','omg','thrilled','pumped','woohoo'],
+  neutral: ['fine','ok','okay','normal','neutral','calm','alright'],
+};
+
+// Audio synthesis using Web Audio API (no external files needed)
+let audioCtx = null;
+
+function getAudioCtx() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return audioCtx;
+}
+
+function playEmotionSound(emotion) {
+  const ac = getAudioCtx();
+  if (ac.state === 'suspended') ac.resume();
+
+  const now = ac.currentTime;
+
+  const sounds = {
+    happy: () => {
+      // Cheerful ascending chime
+      [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
+        const osc = ac.createOscillator();
+        const gain = ac.createGain();
+        osc.connect(gain); gain.connect(ac.destination);
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + i * 0.13);
+        gain.gain.setValueAtTime(0, now + i * 0.13);
+        gain.gain.linearRampToValueAtTime(0.22, now + i * 0.13 + 0.04);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.13 + 0.35);
+        osc.start(now + i * 0.13);
+        osc.stop(now + i * 0.13 + 0.4);
+      });
+    },
+    sad: () => {
+      // Descending minor notes
+      [440, 392, 349.23, 293.66].forEach((freq, i) => {
+        const osc = ac.createOscillator();
+        const gain = ac.createGain();
+        osc.connect(gain); gain.connect(ac.destination);
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + i * 0.22);
+        gain.gain.setValueAtTime(0, now + i * 0.22);
+        gain.gain.linearRampToValueAtTime(0.18, now + i * 0.22 + 0.06);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.22 + 0.55);
+        osc.start(now + i * 0.22);
+        osc.stop(now + i * 0.22 + 0.6);
+      });
+    },
+    angry: () => {
+      // Harsh buzz with low rumble
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      const dist = ac.createWaveShaper();
+      const curve = new Float32Array(256);
+      for (let i = 0; i < 256; i++) { const x = (i * 2 / 256) - 1; curve[i] = (Math.PI + 200) * x / (Math.PI + 200 * Math.abs(x)); }
+      dist.curve = curve;
+      osc.connect(dist); dist.connect(gain); gain.connect(ac.destination);
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(80, now);
+      osc.frequency.linearRampToValueAtTime(60, now + 0.5);
+      gain.gain.setValueAtTime(0.3, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
+      osc.start(now); osc.stop(now + 0.65);
+    },
+    love: () => {
+      // Warm gentle chime - two harmonics
+      [[523.25, 0], [659.25, 0.15], [783.99, 0.3]].forEach(([freq, delay]) => {
+        const osc = ac.createOscillator();
+        const gain = ac.createGain();
+        osc.connect(gain); gain.connect(ac.destination);
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0, now + delay);
+        gain.gain.linearRampToValueAtTime(0.15, now + delay + 0.08);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.8);
+        osc.start(now + delay); osc.stop(now + delay + 0.9);
+      });
+    },
+    excited: () => {
+      // Fast upbeat chirps
+      [600, 800, 700, 1000, 900, 1200].forEach((freq, i) => {
+        const osc = ac.createOscillator();
+        const gain = ac.createGain();
+        osc.connect(gain); gain.connect(ac.destination);
+        osc.type = 'square';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0, now + i * 0.08);
+        gain.gain.linearRampToValueAtTime(0.12, now + i * 0.08 + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.08 + 0.12);
+        osc.start(now + i * 0.08); osc.stop(now + i * 0.08 + 0.15);
+      });
+    },
+    neutral: () => {
+      // Soft single tone
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.connect(gain); gain.connect(ac.destination);
+      osc.type = 'sine';
+      osc.frequency.value = 440;
+      gain.gain.setValueAtTime(0, now);
+      gain.gain.linearRampToValueAtTime(0.1, now + 0.05);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+      osc.start(now); osc.stop(now + 0.45);
+    }
+  };
+
+  if (sounds[emotion]) sounds[emotion]();
+}
+
+function resizeCanvas() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+
+function drawEye(x, y, w, h, emotion, side, blinkScale, offsetX, offsetY) {
+  const c = EMOTIONS[emotion].color;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(1, blinkScale);
+
+  // Pupil offset for look direction (scaled by eye size)
+  const px = offsetX * w * 0.35;
+  const py = offsetY * h * 0.25;
+
+  if (emotion === 'neutral') {
+    ctx.beginPath(); ctx.ellipse(0, 0, w, h, 0, 0, Math.PI*2);
+    ctx.fillStyle = c; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(px, py, w*.45, h*.45, 0, 0, Math.PI*2);
+    ctx.fillStyle = '#080818'; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(px + w*.2, py - h*.2, w*.18, h*.18, 0, 0, Math.PI*2);
+    ctx.fillStyle = 'rgba(255,255,255,0.6)'; ctx.fill();
+
+  } else if (emotion === 'happy') {
+    // Squinted happy eye - arc
+    ctx.beginPath(); ctx.arc(0, 0, w, Math.PI, 0); ctx.closePath();
+    ctx.fillStyle = c; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(w*.3, -h*.3, w*.2, h*.2, 0, 0, Math.PI*2);
+    ctx.fillStyle = 'rgba(255,255,255,0.5)'; ctx.fill();
+
+  } else if (emotion === 'sad') {
+    // Droopy eyes with teardrop hint
+    ctx.beginPath(); ctx.ellipse(0, h*.2, w, h*.85, 0, 0, Math.PI*2);
+    ctx.fillStyle = c; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(px, h*.2 + py, w*.45, h*.4, 0, 0, Math.PI*2);
+    ctx.fillStyle = '#080818'; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(px + w*.2, h*.05 + py, w*.16, h*.16, 0, 0, Math.PI*2);
+    ctx.fillStyle = 'rgba(255,255,255,0.5)'; ctx.fill();
+    // Sad eyebrow
+    const bd = side==='left' ? 1 : -1;
+    ctx.beginPath(); ctx.moveTo(-w, -h*1.35); ctx.lineTo(w, -h*1.35 + bd*h*.55);
+    ctx.strokeStyle = c; ctx.lineWidth = Math.max(3, w * 0.08); ctx.lineCap = 'round'; ctx.stroke();
+
+  } else if (emotion === 'angry') {
+    ctx.beginPath(); ctx.ellipse(0, 0, w, h, 0, 0, Math.PI*2);
+    ctx.fillStyle = c; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(px, py, w*.42, h*.42, 0, 0, Math.PI*2);
+    ctx.fillStyle = '#080818'; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(px + w*.18, py - h*.18, w*.15, h*.15, 0, 0, Math.PI*2);
+    ctx.fillStyle = 'rgba(255,255,255,0.4)'; ctx.fill();
+    // Angry eyebrow — note: SWITCHED from original (left was -1, right was +1 → now reversed)
+    const ad = side==='left' ? 1 : -1;
+    ctx.beginPath(); ctx.moveTo(-w*1.1, -h*1.4); ctx.lineTo(w*1.1, -h*1.4 + ad*h*.8);
+    ctx.strokeStyle = c; ctx.lineWidth = Math.max(3.5, w * 0.09); ctx.lineCap = 'round'; ctx.stroke();
+
+  } else if (emotion === 'love') {
+    const hs = w*.85;
+    ctx.beginPath();
+    ctx.moveTo(0, hs*.4);
+    ctx.bezierCurveTo(0, -hs*.1, -hs*1.1, -hs*.1, -hs*1.1, -hs*.5);
+    ctx.bezierCurveTo(-hs*1.1, -hs*1.2, 0, -hs*1.0, 0, -hs*.2);
+    ctx.bezierCurveTo(0, -hs*1.0, hs*1.1, -hs*1.2, hs*1.1, -hs*.5);
+    ctx.bezierCurveTo(hs*1.1, -hs*.1, 0, -hs*.1, 0, hs*.4);
+    ctx.fillStyle = c; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(-hs*.35, -hs*.5, hs*.25, hs*.2, -0.4, 0, Math.PI*2);
+    ctx.fillStyle = 'rgba(255,255,255,0.4)'; ctx.fill();
+
+  } else if (emotion === 'excited') {
+    const bounce = Math.sin(excitedBounce)*.12;
+    ctx.scale(1+bounce, 1-bounce*.5);
+    ctx.beginPath(); ctx.ellipse(0, 0, w*1.1, h*1.1, 0, 0, Math.PI*2);
+    ctx.fillStyle = c; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(px, py, w*.38, h*.38, 0, 0, Math.PI*2);
+    ctx.fillStyle = '#080818'; ctx.fill();
+    ctx.beginPath(); ctx.ellipse(px + w*.22, py - h*.25, w*.22, h*.22, 0, 0, Math.PI*2);
+    ctx.fillStyle = 'rgba(255,255,255,0.7)'; ctx.fill();
+    // Excited eyebrow (switched)
+    const bd2 = side==='left' ? 1 : -1;
+    ctx.beginPath(); ctx.moveTo(-w, -h*1.5 + bd2*h*.3); ctx.lineTo(w, -h*1.5 - bd2*h*.3);
+    ctx.strokeStyle = c; ctx.lineWidth = Math.max(3, w * 0.08); ctx.lineCap = 'round'; ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function spawnStar(x, y) {
+  excitedStars.push({x, y, vx:(Math.random()-.5)*4, vy:-Math.random()*3-1, life:1, size:Math.random()*6+3});
+}
+
+function drawStars() {
+  excitedStars = excitedStars.filter(s=>s.life>0);
+  for (const s of excitedStars) {
+    ctx.save(); ctx.globalAlpha = s.life;
+    ctx.fillStyle = EMOTIONS.excited.color;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.size, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+    s.x += s.vx; s.y += s.vy; s.life -= 0.03;
+  }
+}
+
+function drawGlow(color) {
+  const W=canvas.width, H=canvas.height;
+  const g = ctx.createRadialGradient(W/2, H/2, H*.05, W/2, H/2, H*.9);
+  g.addColorStop(0, color+'22'); g.addColorStop(1, 'transparent');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+}
+
+function updateLookTarget() {
+  const now = Date.now();
+  if (now - lastLook > LOOK_INTERVAL) {
+    lastLook = now;
+    // Look left or right naturally
+    const dir = Math.random() < 0.5 ? -1 : 1;
+    eyeOffsetTargetX = dir * (0.6 + Math.random() * 0.3);
+    eyeOffsetTargetY = (Math.random() - 0.5) * 0.2;
+    // Return to center after 1.5 seconds
+    setTimeout(() => {
+      eyeOffsetTargetX = 0;
+      eyeOffsetTargetY = 0;
+    }, 1500);
+  }
+  // Smooth lerp toward target
+  eyeOffsetX += (eyeOffsetTargetX - eyeOffsetX) * 0.08;
+  eyeOffsetY += (eyeOffsetTargetY - eyeOffsetY) * 0.08;
+}
+
+function draw() {
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#05050f'; ctx.fillRect(0, 0, W, H);
+  drawGlow(EMOTIONS[currentEmotion].color);
+
+  const now = Date.now();
+
+  // Blink logic
+  if (!isBlinking && now - lastBlink > blinkInterval) {
+    isBlinking = true; blinkProgress = 0;
+  }
+  if (isBlinking) {
+    blinkProgress += 0.18;
+    if (blinkProgress >= Math.PI) {
+      isBlinking = false;
+      lastBlink = Date.now();
+      blinkInterval = 3000 + Math.random() * 2000;
+    }
+  }
+  const bs = isBlinking ? Math.max(0.05, Math.abs(Math.cos(blinkProgress))) : 1;
+
+  // Natural look-around
+  updateLookTarget();
+
+  // Excited extras
+  if (currentEmotion === 'excited') {
+    excitedBounce += 0.12;
+    if (Math.random() < 0.06) spawnStar(W*(0.25+Math.random()*.5), H*(0.1+Math.random()*.4));
+    drawStars();
+  }
+
+  // Love floating hearts
+  if (currentEmotion === 'love') {
+    const t = Date.now() / 800;
+    const hearts = [
+      {x:W*.15, y:H*.15+Math.sin(t)*8, s:.7},
+      {x:W*.85, y:H*.12+Math.sin(t+1)*8, s:.5},
+      {x:W*.5,  y:H*.06+Math.sin(t+2)*8, s:.9}
+    ];
+    for (const h of hearts) {
+      ctx.save(); ctx.translate(h.x, h.y); ctx.scale(h.s*1.2, h.s*1.2);
+      ctx.fillStyle = EMOTIONS.love.color + 'bb';
+      ctx.beginPath();
+      const hs = 16;
+      ctx.moveTo(0, hs*.4);
+      ctx.bezierCurveTo(0,-hs*.1,-hs*1.1,-hs*.1,-hs*1.1,-hs*.5);
+      ctx.bezierCurveTo(-hs*1.1,-hs*1.2,0,-hs*1.0,0,-hs*.2);
+      ctx.bezierCurveTo(0,-hs*1.0,hs*1.1,-hs*1.2,hs*1.1,-hs*.5);
+      ctx.bezierCurveTo(hs*1.1,-hs*.1,0,-hs*.1,0,hs*.4);
+      ctx.fill(); ctx.restore();
+    }
+  }
+
+  // Eyes spread wide, positioned in lower area of screen
+  const eyeW = W * 0.17;
+  const eyeH = H * 0.28;
+  const eyeY = H * 0.65;
+  const eyeLX = W * 0.28;
+  const eyeRX = W * 0.72;
+
+  drawEye(eyeLX, eyeY, eyeW, eyeH, currentEmotion, 'left', bs, eyeOffsetX, eyeOffsetY);
+  drawEye(eyeRX, eyeY, eyeW, eyeH, currentEmotion, 'right', bs, eyeOffsetX, eyeOffsetY);
+
+  requestAnimationFrame(draw);
+}
+
+function setEmotion(name) {
+  currentEmotion = name;
+  excitedStars = [];
+  excitedBounce = 0;
+  playEmotionSound(name);
+}
+
+function parseEmotion(text) {
+  const t = text.toLowerCase();
+  for (const [emo, words] of Object.entries(KEYWORDS)) {
+    if (words.some(w => t.includes(w))) return emo;
+  }
+  return null;
+}
+
+// Auto-start mic — always on, no button
+function startMic() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return;
+  recognition = new SR();
+  recognition.continuous = true;
+  recognition.interimResults = true;
+  recognition.lang = 'en-US';
+  recognition.onresult = (e) => {
+    let final = '', interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const t = e.results[i][0].transcript;
+      if (e.results[i].isFinal) final += t; else interim += t;
+    }
+    const heard = final || interim;
+    if (heard) {
+      const emo = parseEmotion(heard);
+      if (emo) setEmotion(emo);
+    }
+  };
+  recognition.onerror = (e) => {
+    if (e.error !== 'no-speech') {
+      setTimeout(startMic, 1000);
+    }
+  };
+  recognition.onend = () => {
+    setTimeout(startMic, 300);
+  };
+  recognition.start();
+}
+
+window.addEventListener('resize', () => { resizeCanvas(); });
+resizeCanvas();
+setEmotion('neutral');
+draw();
+
+let micStarted = false;
+
+function activateMic() {
+  if (micStarted) return;
+  micStarted = true;
+  // Hide button with transition
+  document.getElementById('mic-btn').classList.add('hidden');
+  // Unlock audio context
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  startMic();
+}
+</script>
+</body>
+</html>
